@@ -92,6 +92,7 @@ struct create_tensors_helper : public create_tensors_helper_interface {
     bool create_mellum_tensors(const LLM_TN & tn);
 
     bool create_qwen3next_tensors(const LLM_TN & tn);
+    bool create_olala_tensors(const LLM_TN & tn);
 
     bool create_lfm2_tensors(const LLM_TN & tn);
     bool create_lfm3_tensors(const LLM_TN & tn);
@@ -2246,6 +2247,106 @@ bool create_tensors_helper::create_lfm3_tensors(const LLM_TN & tn) {
     }
 
     return use_mmap_buffer;
+}
+
+
+bool create_tensors_helper::create_olala_tensors(const LLM_TN & tn) {
+    LOADING_PRELUDE
+
+    auto is_M = [&](int il) { return hparams.is_recurrent(il); };
+
+    // SSM (Mamba3-MIMO) constants
+    const int64_t H_ssm    = hparams.ssm_d_inner / hparams.ssm_dt_rank;  // 48
+    const int64_t Hdim_ssm = hparams.ssm_dt_rank;                        // 64 (headdim)
+    const int64_t d_state  = hparams.ssm_d_state;                        // 128
+    const int64_t R        = hparams.olala_mamba_mimo_dim;               // 4
+    const int64_t G        = hparams.ssm_n_group;                        // 1
+    const int64_t angles_d = hparams.olala_num_rope_angles;              // 32
+    const int64_t d_in_static = H_ssm * (2 * Hdim_ssm + 3);              // 6288
+    const int64_t d_in_dyn    = 2 * G * d_state * R + angles_d;          // 1056
+
+    // Attention (Diff-TPA-V2) constants
+    const int64_t n_head_attn = hparams.olala_n_signal_heads + hparams.olala_n_noise_heads; // 48
+    const int64_t n_kv_ola    = hparams.olala_n_noise_heads;                             // 12
+    const int64_t head_dim    = hparams.n_embd_head_k_full;                              // 128
+    const int64_t tpa_rank    = hparams.olala_tpa_rank;                                  // 4
+
+    // MoE constants
+    const int64_t moe_n_embd = hparams.moe_latent_size > 0 ? hparams.moe_latent_size : n_embd;
+    const int64_t ff_exp     = hparams.n_ff_exp ? hparams.n_ff_exp : (int64_t) hparams.n_ff_exp_arr[0];
+    const int64_t ff_shexp   = hparams.n_ff_shexp;
+
+    // embeddings + LM head (no final norm: olala.final_norm == false)
+    model.tok_embd = create_tensor(ctx_input, tn(LLM_TENSOR_TOKEN_EMBD, "weight"), { n_embd, n_vocab });
+    model.output   = create_tensor(ctx_output, tn(LLM_TENSOR_OUTPUT, "weight"), { n_embd, n_vocab }, llama_model_loader::TENSOR_NOT_REQUIRED);
+    if (model.output == nullptr) {
+        model.output = create_tensor(ctx_output, tn(LLM_TENSOR_TOKEN_EMBD, "weight"), { n_embd, n_vocab }, llama_model_loader::TENSOR_DUPLICATED);
+    }
+
+    for (int i = 0; i < n_layer; ++i) {
+        ggml_context * ctx_layer = ctx_for_layer(i);
+        ggml_context * ctx_split = ctx_for_layer_split(i);
+        auto & layer = model.layers[i];
+
+        // geodesic-residual scalars (4 per block)
+        layer.geo_mixer_scale = create_tensor(ctx_layer, tn(LLM_TENSOR_GEODESIC_MIXER_SCALE, i), { 1 });
+        layer.geo_mixer_bias  = create_tensor(ctx_layer, tn(LLM_TENSOR_GEODESIC_MIXER_BIAS,  i), { 1 });
+        layer.geo_mlp_scale   = create_tensor(ctx_layer, tn(LLM_TENSOR_GEODESIC_MLP_SCALE,   i), { 1 });
+        layer.geo_mlp_bias    = create_tensor(ctx_layer, tn(LLM_TENSOR_GEODESIC_MLP_BIAS,    i), { 1 });
+
+        const int64_t mixer_in = is_M(i) ? (H_ssm * Hdim_ssm) : (hparams.olala_n_signal_heads * head_dim);
+        layer.wo = create_tensor(ctx_split, tn(LLM_TENSOR_ATTN_OUT, "weight", i), { mixer_in, n_embd });
+
+        if (is_M(i)) {
+            layer.ssm_in     = create_tensor(ctx_split, tn(LLM_TENSOR_SSM_IN,     "weight", i), { n_embd, d_in_static });
+            layer.ssm_in_dyn = create_tensor(ctx_split, tn(LLM_TENSOR_SSM_IN_DYN, "weight", i), { n_embd, d_in_dyn   });
+
+            layer.ssm_b_norm = create_tensor(ctx_layer, tn(LLM_TENSOR_SSM_B_NORM, "weight", i), { d_state });
+            layer.ssm_c_norm = create_tensor(ctx_layer, tn(LLM_TENSOR_SSM_C_NORM, "weight", i), { d_state });
+
+            layer.ssm_b_bias = create_tensor(ctx_layer, tn(LLM_TENSOR_SSM_B_BIAS, i), { d_state, R, H_ssm });
+            layer.ssm_c_bias = create_tensor(ctx_layer, tn(LLM_TENSOR_SSM_C_BIAS, i), { d_state, R, H_ssm });
+
+            layer.ssm_dt_bias = create_tensor(ctx_layer, tn(LLM_TENSOR_SSM_DT_BIAS, i), { H_ssm });
+            layer.ssm_d       = create_tensor(ctx_layer, tn(LLM_TENSOR_SSM_D,       i), { H_ssm });
+
+            layer.ssm_mimo_x = create_tensor(ctx_split, tn(LLM_TENSOR_SSM_MIMO_X, i), { Hdim_ssm, R, H_ssm });
+            layer.ssm_mimo_z = create_tensor(ctx_split, tn(LLM_TENSOR_SSM_MIMO_Z, i), { Hdim_ssm, R, H_ssm });
+            layer.ssm_mimo_o = create_tensor(ctx_split, tn(LLM_TENSOR_SSM_MIMO_O, i), { Hdim_ssm, R, H_ssm });
+
+            layer.ssm_m3_bias  = create_tensor(ctx_layer, tn(LLM_TENSOR_SSM_M3_BIAS,  i), { d_state, 2*R, H_ssm },  llama_model_loader::TENSOR_NOT_REQUIRED);
+            layer.ssm_m3_mxz   = create_tensor(ctx_layer, tn(LLM_TENSOR_SSM_M3_MXZ,   i), { Hdim_ssm, 2*R, H_ssm }, llama_model_loader::TENSOR_NOT_REQUIRED);
+            layer.ssm_m3_norms = create_tensor(ctx_layer, tn(LLM_TENSOR_SSM_M3_NORMS, i), { d_state, 2 },          llama_model_loader::TENSOR_NOT_REQUIRED);
+            layer.ssm_m3_misc  = create_tensor(ctx_layer, tn(LLM_TENSOR_SSM_M3_MISC,  i), { H_ssm, 2 },            llama_model_loader::TENSOR_NOT_REQUIRED);
+        } else {
+            layer.wq                  = create_tensor(ctx_split, tn(LLM_TENSOR_ATTN_Q,              "weight", i), { n_embd, n_head_attn * head_dim });
+            layer.attn_wa_k           = create_tensor(ctx_split, tn(LLM_TENSOR_ATTN_WA_K,           "weight", i), { n_embd, n_kv_ola  * tpa_rank });
+            layer.attn_wa_v           = create_tensor(ctx_split, tn(LLM_TENSOR_ATTN_WA_V,           "weight", i), { n_embd, n_kv_ola  * tpa_rank });
+            layer.attn_wb_k           = create_tensor(ctx_split, tn(LLM_TENSOR_ATTN_WB_K,           "weight", i), { n_embd, tpa_rank * head_dim });
+            layer.attn_wb_v           = create_tensor(ctx_split, tn(LLM_TENSOR_ATTN_WB_V,           "weight", i), { n_embd, tpa_rank * head_dim });
+            layer.attn_shift_k        = create_tensor(ctx_split, tn(LLM_TENSOR_ATTN_SHIFT_K,        "weight", i), { n_embd, n_kv_ola });
+            layer.attn_shift_v        = create_tensor(ctx_split, tn(LLM_TENSOR_ATTN_SHIFT_V,        "weight", i), { n_embd, n_kv_ola });
+            layer.attn_lambda         = create_tensor(ctx_split, tn(LLM_TENSOR_ATTN_LAMBDA,         "weight", i), { n_embd, n_kv_ola });
+            layer.attn_softmax_scaler = create_tensor(ctx_layer, tn(LLM_TENSOR_ATTN_SOFTMAX_SCALER,           i), { n_head_attn });
+
+            layer.attn_q_norm = create_tensor(ctx_layer, tn(LLM_TENSOR_ATTN_Q_NORM, "weight", i), { head_dim });
+            layer.attn_k_norm = create_tensor(ctx_layer, tn(LLM_TENSOR_ATTN_K_NORM, "weight", i), { head_dim });
+
+            layer.attn_gate = create_tensor(ctx_split, tn(LLM_TENSOR_ATTN_GATE, "weight", i), { n_embd, hparams.olala_n_signal_heads * head_dim });
+        }
+
+        // MoE (every block)
+        layer.ffn_gate_inp    = create_tensor(ctx_split, tn(LLM_TENSOR_FFN_GATE_INP,    "weight", i), { n_embd, n_expert });
+        layer.ffn_exp_probs_b = create_tensor(ctx_layer, tn(LLM_TENSOR_FFN_EXP_PROBS_B,           i), { n_expert });
+        layer.ffn_latent_down = create_tensor(ctx_split, tn(LLM_TENSOR_FFN_LATENT_DOWN, "weight", i), { n_embd, moe_n_embd });
+        layer.ffn_latent_up   = create_tensor(ctx_split, tn(LLM_TENSOR_FFN_LATENT_UP,   "weight", i), { moe_n_embd, n_embd });
+        layer.ffn_up_exps     = create_tensor(ctx_split, tn(LLM_TENSOR_FFN_UP_EXPS,     "weight", i), { moe_n_embd, ff_exp, n_expert });
+        layer.ffn_down_exps   = create_tensor(ctx_split, tn(LLM_TENSOR_FFN_DOWN_EXPS,   "weight", i), { ff_exp, moe_n_embd, n_expert });
+        layer.ffn_up_shexp    = create_tensor(ctx_split, tn(LLM_TENSOR_FFN_UP_SHEXP,    "weight", i), { n_embd, ff_shexp });
+        layer.ffn_down_shexp  = create_tensor(ctx_split, tn(LLM_TENSOR_FFN_DOWN_SHEXP,  "weight", i), { ff_shexp, n_embd });
+    }
+
+    return false;
 }
 
 bool create_tensors_helper::create_qwen3next_tensors(const LLM_TN & tn) {
@@ -7091,6 +7192,8 @@ bool create_tensors_helper::create_tensors() {
             use_mmap_buffer = create_lfm3_tensors(tn); break;
         case LLM_ARCH_QWEN3NEXT:
             use_mmap_buffer = create_qwen3next_tensors(tn); break;
+        case LLM_ARCH_OLALA:
+            use_mmap_buffer = create_olala_tensors(tn); break;
         case LLM_ARCH_QWEN4EXP:
             use_mmap_buffer = create_qwen4exp_tensors(tn); break;
         case LLM_ARCH_QWEN35MOE:

@@ -145,6 +145,7 @@ struct llama_kv_cache {
     std::vector<struct ggml_tensor *> k_l; // per layer
     std::vector<struct ggml_tensor *> v_l;
     std::vector<struct ggml_tensor *> s_l; // per layer recurrent state storage (Qwen3Next)
+    std::vector<struct ggml_tensor *> olala_shift_l; // per V-layer token-shift carry (Olala)
 
     // Persistent DSA indexer-key cache. One per indexer layer, MQA single head:
     // [indexer_head_size, kv_size]. Stores architecture-specific indexer keys in their

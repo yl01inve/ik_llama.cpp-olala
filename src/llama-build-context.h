@@ -352,6 +352,7 @@ struct llm_build_context {
     ggml_cgraph * build_starcoder2();
 
     ggml_cgraph * build_mamba();
+    ggml_cgraph * build_olala();
 
     ggml_cgraph * build_nemotron_h();
 

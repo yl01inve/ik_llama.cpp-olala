@@ -3765,6 +3765,10 @@ ggml_cgraph * llm_build_context::llama_build_graph(
             {
                 result = llm.build_mamba();
             } break;
+        case LLM_ARCH_OLALA:
+            {
+                result = llm.build_olala();
+            } break;
         case LLM_ARCH_NEMOTRON_H:
         case LLM_ARCH_NEMOTRON_H_MOE:
             {

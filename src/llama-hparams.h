@@ -508,7 +508,40 @@ struct llama_hparams {
     // llm_load_hparams, default false.
     bool use_qnext_state_layout = false;
 
+    // Olala (Mamba3-MIMO + Diff-TPA-V2 + geodesic-residual)
+    uint32_t olala_mamba_mimo_dim   = 0; // R, rank-dim of Q/K/MIMO
+    uint32_t olala_mamba_headdim    = 0; // D_v, value-head dim inside the SSM
+    uint32_t olala_n_signal_heads   = 0; // attention output: snr*n_noise = n_signal
+    uint32_t olala_n_noise_heads    = 0; // KV-head count for V-layer attention
+    uint32_t olala_tpa_rank         = 0; // TPA factorization rank
+    uint32_t olala_num_rope_angles  = 0; // head-angle dimension inside Mamba3-MIMO
+    uint32_t olala_slw_wsize        = 0; // scalable-softmax position clamp
+    float    olala_gate_bias        = 0.0f; // additive bias inside the elementwise gate (silu(g+b))
+    bool     olala_any              = false; // arch is olala (hparams hook)
+
+    // token-shift carry row width for V layers (K_prev + V_prev)
+    uint32_t olala_n_embd_r() const {
+        return 2u * n_embd_head_k_full * olala_n_noise_heads;
+    }
+
+    // Mamba3-MIMO recurrent state row width (4 components)
+    uint32_t olala_n_embd_s() const {
+        const uint32_t H     = ssm_d_inner / ssm_dt_rank;
+        const uint32_t D_v   = ssm_dt_rank;
+        const uint32_t D_qk  = ssm_d_state;
+        const uint32_t R     = olala_mamba_mimo_dim;
+        const uint32_t n_ang = ssm_d_state / 4;
+        return H * D_v * D_qk    // ssm_state
+             + H * R   * D_qk    // K_state
+             + H * R   * D_v     // V_state
+             + H * n_ang;        // angle_state
+    }
+
     uint32_t n_embd_k_s() const { // dimension of the rolling state embeddings
+        if (olala_any) {
+            // Olala M-layers have no rolling conv state
+            return 0;
+        }
         if (use_qnext_state_layout) {
             // qwen3next keeps all recurrent state in the V-cache tail
             return 0;
@@ -522,6 +555,9 @@ struct llama_hparams {
     }
 
     uint32_t n_embd_v_s() const { // dimension of the recurrent state embeddings
+        if (olala_any) {
+            return olala_n_embd_s();
+        }
         if (n_shortconv_l_cache > 0) {
             return (n_shortconv_l_cache - 1) * n_embd;
         }

@@ -953,6 +953,70 @@ void llm_load_hparams(
                     default: model.type = e_model::MODEL_UNKNOWN;
                 }
             } break;
+        case LLM_ARCH_OLALA:
+            {
+                ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, hparams.f_norm_rms_eps);
+                ml.get_key(LLM_KV_ATTENTION_SLIDING_WINDOW,    hparams.olala_slw_wsize, false);
+                ml.get_key(LLM_KV_ATTN_LOGIT_SOFTCAPPING,      hparams.f_attn_logit_softcapping, false);
+                if (hparams.f_attn_logit_softcapping > 0.0f) {
+                    hparams.attn_soft_cap = true;
+                }
+
+                ml.get_key_or_arr(LLM_KV_EXPERT_FEED_FORWARD_LENGTH, hparams.n_ff_exp_arr, hparams.n_layer, false);
+                for (uint32_t i = 0; i < hparams.n_layer; ++i) {
+                    if (hparams.n_ff_exp_arr[i] > hparams.n_ff_exp) {
+                        hparams.n_ff_exp = hparams.n_ff_exp_arr[i];
+                    }
+                }
+                ml.get_key(LLM_KV_EXPERT_SHARED_FEED_FORWARD_LENGTH, hparams.n_ff_shexp, false);
+                ml.get_key(LLM_KV_EXPERT_SHARED_COUNT,               hparams.n_expert_shared, false);
+                ml.get_key(LLM_KV_EXPERT_WEIGHTS_SCALE,              hparams.expert_weights_scale, false);
+                ml.get_key(LLM_KV_EXPERT_GATING_FUNC,                hparams.expert_gating_func, false);
+                ml.get_key(LLM_KV_MOE_LATENT_SIZE,                   hparams.moe_latent_size, false);
+
+                ml.get_key(LLM_KV_SSM_INNER_SIZE,     hparams.ssm_d_inner);
+                ml.get_key(LLM_KV_SSM_STATE_SIZE,     hparams.ssm_d_state);
+                ml.get_key(LLM_KV_SSM_GROUP_COUNT,    hparams.ssm_n_group);
+                ml.get_key(LLM_KV_SSM_TIME_STEP_RANK, hparams.ssm_dt_rank);
+
+                const std::string arch = ml.get_arch_name();
+                ml.get_key(arch + ".mamba_mimo_dim",   hparams.olala_mamba_mimo_dim);
+                ml.get_key(arch + ".mamba_headdim",    hparams.olala_mamba_headdim);
+                ml.get_key(arch + ".num_signal_heads", hparams.olala_n_signal_heads);
+                ml.get_key(arch + ".num_noise_heads",  hparams.olala_n_noise_heads);
+                ml.get_key(arch + ".tpa_rank",         hparams.olala_tpa_rank);
+                ml.get_key(arch + ".num_rope_angles",  hparams.olala_num_rope_angles);
+                ml.get_key(arch + ".gate_bias",        hparams.olala_gate_bias, false);
+
+                hparams.olala_any = true;
+                {
+                    uint32_t head_len = 0;
+                    ml.get_key(LLM_KV_ATTENTION_KEY_LENGTH, head_len, false);
+                    if (head_len == 0) {
+                        head_len = 128;
+                    }
+                    hparams.n_embd_head_k_full = head_len;
+                    hparams.n_embd_head_v_full = head_len;
+                }
+
+                // Layer-types string: 'M' for Mamba3-MIMO (recurrent), 'V' for Diff-TPA-V2 (attention).
+                std::string layer_types;
+                ml.get_key(arch + ".layer_types", layer_types);
+                if (layer_types.size() != hparams.n_layer) {
+                    throw std::runtime_error("olala: layer_types length (" + std::to_string(layer_types.size()) +
+                                             ") != n_layer (" + std::to_string(hparams.n_layer) + ")");
+                }
+                for (uint32_t i = 0; i < hparams.n_layer; ++i) {
+                    const bool is_M = (layer_types[i] == 'M');
+                    hparams.recurrent_layer_arr[i] = is_M;
+                    hparams.n_head_arr[i]    = hparams.olala_n_signal_heads + hparams.olala_n_noise_heads;
+                    hparams.n_head_kv_arr[i] = is_M ? 0u : hparams.olala_n_noise_heads;
+                    hparams.n_ff_arr[i]      = 0u; // no dense FFN — MoE per block
+                    hparams.swa_layers[i]    = 0;
+                }
+
+                model.type = e_model::MODEL_UNKNOWN;
+            } break;
         case LLM_ARCH_QWEN4EXP:
             {
                 ml.get_key(LLM_KV_EXPERT_FEED_FORWARD_LENGTH,        hparams.n_ff_exp, false);

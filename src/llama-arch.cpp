@@ -9,6 +9,7 @@ static const std::map<llm_arch, const char *> LLM_ARCH_NAMES = {
     { LLM_ARCH_NANBEIGE,        "nanbeige"     },
     { LLM_ARCH_INKLING2_LOOP,   "inkling2_loop" },
     { LLM_ARCH_K2_HORIZON,      "k2-horizon"   },
+    { LLM_ARCH_OLALA,           "olala"        },
     { LLM_ARCH_LLAMA4,          "llama4"       },
     { LLM_ARCH_DECI,            "deci"         },
     { LLM_ARCH_FALCON,          "falcon"       },
@@ -466,6 +467,7 @@ bool llm_arch_is_hybrid(const llm_arch & arch) {
     case LLM_ARCH_NEMOTRON_H:
     case LLM_ARCH_NEMOTRON_H_MOE:
     case LLM_ARCH_INKLING2_LOOP:
+    case LLM_ARCH_OLALA:
         return true;
     default:
         return false;

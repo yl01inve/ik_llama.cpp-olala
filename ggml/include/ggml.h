@@ -756,6 +756,18 @@ extern "C" {
         GGML_OP_INKLING2_MIX,
         GGML_OP_INKLING2_CONV,
 
+        // Olala (Mamba3-MIMO hybrid + Diff-TPA attention + latent MoE)
+        GGML_OP_MAMBA3_MIMO,
+        GGML_OP_GEODESIC,
+        GGML_OP_OLALA_MOE,
+        GGML_OP_OLALA_MMV,
+        GGML_OP_OLALA_TPA_PREP,
+        GGML_OP_OLALA_DIFF_GATE,
+        GGML_OP_OLALA_TPA_ATTN,
+        GGML_OP_OLALA_TPA_EXPAND,
+
+        GGML_OP_CUSTOM,
+
         GGML_OP_COUNT,
     };
 
@@ -3031,6 +3043,156 @@ extern "C" {
             ggml_custom3_op_t       fun,
             int                     n_tasks,
             void                  * userdata);
+
+    // N-ary custom op: inputs passed as an array, kernel gets (dst, ith, nth, userdata)
+    typedef void (*ggml_custom_op_t)(struct ggml_tensor * dst , int ith, int nth, void * userdata);
+
+    GGML_API struct ggml_tensor * ggml_custom_4d(
+            struct ggml_context * ctx,
+            enum ggml_type        type,
+            int64_t               ne0,
+            int64_t               ne1,
+            int64_t               ne2,
+            int64_t               ne3,
+            struct ggml_tensor ** args,
+            int                   n_args,
+            ggml_custom_op_t      fun,
+            int                   n_tasks,
+            void                * userdata);
+
+    GGML_API struct ggml_tensor * ggml_custom_inplace(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * a,
+            struct ggml_tensor ** args,
+            int                   n_args,
+            ggml_custom_op_t      fun,
+            int                   n_tasks,
+            void                * userdata);
+
+    // Olala: Mamba3-MIMO recurrent mixer (portable ggml op)
+    GGML_API struct ggml_tensor * ggml_mamba3_mimo(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * pdyn,
+            struct ggml_tensor  * pstat,
+            struct ggml_tensor  * bias,
+            struct ggml_tensor  * mxz,
+            struct ggml_tensor  * mimo_o,
+            struct ggml_tensor  * norms,
+            struct ggml_tensor  * misc,
+            struct ggml_tensor  * state,
+            float                 eps,
+            float                 a_floor);
+
+    // in-place variant: reads/writes the cache rows selected by ids
+    GGML_API struct ggml_tensor * ggml_mamba3_mimo_inplace(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * pdyn,
+            struct ggml_tensor  * pstat,
+            struct ggml_tensor  * bias,
+            struct ggml_tensor  * mxz,
+            struct ggml_tensor  * mimo_o,
+            struct ggml_tensor  * norms,
+            struct ggml_tensor  * misc,
+            struct ggml_tensor  * states,
+            struct ggml_tensor  * ids,
+            struct ggml_tensor  * state_dst,
+            float                 eps,
+            float                 a_floor);
+
+    GGML_API size_t ggml_mamba3_mimo_work_size(const struct ggml_tensor * op, int n_threads);
+
+    // Olala: geodesic residual y = x rotated by angle(x)*scale + bias, gated by g
+    GGML_API struct ggml_tensor * ggml_geodesic(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * x,
+            struct ggml_tensor  * g,
+            struct ggml_tensor  * scale,
+            struct ggml_tensor  * bias,
+            float                 inv_depth);
+
+    // Olala: fused MoE block (latent down, router, top-k, experts, latent up, shared expert)
+    GGML_API struct ggml_tensor * ggml_olala_moe(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * x,
+            struct ggml_tensor  * w_lat_down,
+            struct ggml_tensor  * w_router,
+            struct ggml_tensor  * router_bias,
+            struct ggml_tensor  * w_up_exps,
+            struct ggml_tensor  * w_down_exps,
+            struct ggml_tensor  * w_lat_up,
+            struct ggml_tensor  * w_up_sh,
+            struct ggml_tensor  * w_down_sh,
+            int                   n_expert_used,
+            float                 w_scale,
+            int                   expert_cache_mib);
+
+    GGML_API size_t ggml_olala_moe_work_size(const struct ggml_tensor * op, int n_threads);
+
+    // y = concat_i(W_i^T x) over a list of weight matrices
+    GGML_API struct ggml_tensor * ggml_olala_mmv(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * x,
+            struct ggml_tensor ** ws,
+            int                   n_ws);
+
+    // Olala Diff-TPA attention preparation of the V-layer (semantic reference: ggml_compute_forward_olala_tpa_prep_f32):
+    // packs q~, k/v factor rows, scalers and the per-sequence prev-carry into one flat f32 buffer
+    GGML_API struct ggml_tensor * ggml_olala_tpa_prep(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * pr,
+            struct ggml_tensor  * prev,
+            struct ggml_tensor  * pos,
+            struct ggml_tensor  * q_norm,
+            struct ggml_tensor  * k_norm,
+            struct ggml_tensor  * scaler,
+            int H, int Hn, int R, int Dh, int Hs, int n_seqs,
+            float eps, float wsize, float gate_b);
+
+    // factored variant: K/V are produced as packed factor rows
+    //   (ggml_olala_tpa_row_k / ggml_olala_tpa_row_v); see ggml_olala_tpa_attn for how the rows are read back
+    GGML_API struct ggml_tensor * ggml_olala_tpa_prep_factored(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * pr,
+            struct ggml_tensor  * prev,
+            struct ggml_tensor  * pos,
+            struct ggml_tensor  * q_norm,
+            struct ggml_tensor  * k_norm,
+            struct ggml_tensor  * scaler,
+            int H, int Hn, int R, int Dh, int Hs, int n_seqs,
+            float eps, float wsize, float gate_b);
+
+    GGML_API int64_t ggml_olala_tpa_row_k(int Hn, int R, int Dh);
+    GGML_API int64_t ggml_olala_tpa_row_v(int Hn, int R, int Dh);
+
+    // Olala: attention over a factored Olala TPA cache (semantic reference: ggml_compute_forward_olala_tpa_attn_f32):
+    // q (Dh, H, T, n_seq) f32 (q~ of ggml_olala_tpa_prep_factored), k (KR, n_kv, n_seq) / v (VR, n_kv, n_seq)
+    // f16/f32 factor rows, causal mask (n_kv, T, 1, n_seq), prev (n_kv, n_seq) i32 (read row ids)
+    GGML_API struct ggml_tensor * ggml_olala_tpa_attn(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * q,
+            struct ggml_tensor  * k,
+            struct ggml_tensor  * v,
+            struct ggml_tensor  * mask,
+            struct ggml_tensor  * prev,
+            int Hn, int R,
+            float scale, float softcap);
+
+    // Olala: expand packed factor rows back to full K/V (Hn heads)
+    //   (ggml_olala_tpa_attn (K without the k_norm weight, which is in q~))
+    GGML_API struct ggml_tensor * ggml_olala_tpa_expand(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * rows,
+            struct ggml_tensor  * prev,
+            int Hn, int R, int Dh,
+            bool is_v);
+
+    // Olala: differential combine + gate: attn (Dh, H, T), lam (Hn, T), gs (Hs*Dh, T) -> (Hs*Dh, T)
+    // out[(hn*snr+i)*Dh+d] = (attn[(hn*(snr+1)+i)*Dh+d] - lam[hn]*attn[(hn*(snr+1)+snr)*Dh+d]) * gs[(hn*snr+i)*Dh+d]
+    GGML_API struct ggml_tensor * ggml_olala_diff_gate(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * attn,
+            struct ggml_tensor  * lam,
+            struct ggml_tensor  * gs);
 
     // loss function
 

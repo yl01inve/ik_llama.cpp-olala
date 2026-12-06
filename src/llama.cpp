@@ -1695,6 +1695,17 @@ static bool llama_kv_cache_init(
                 cache.s_l_direct_seq_cp = true;
             }
 
+            if (model.arch == LLM_ARCH_OLALA && !qnext_recurrent) {
+                // V-layer token-shift carry: [K_prev | V_prev] = 2 * head_dim * n_kv floats
+                if (cache.olala_shift_l.empty()) {
+                    cache.olala_shift_l.resize(n_layer, nullptr);
+                }
+                const uint32_t carry = hparams.olala_n_embd_r();
+                ggml_tensor * sh = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, carry, qnext_state_slots);
+                ggml_format_name(sh, "cache_olala_shift_l%d", i);
+                cache.olala_shift_l[i] = sh;
+            }
+
             // a PLE layer that is not recurrent has no state row to extend, so it gets one
             // holding nothing but the convolution history
             if (hparams.n_embd_ple_conv(i) > 0 && cache.s_l[i] == nullptr) {
@@ -10943,6 +10954,7 @@ enum llama_rope_type llama_rope_type(const struct llama_model * model) {
         case LLM_ARCH_GLM5NEXT_DASHED:
         case LLM_ARCH_RAON1_NANO:
         case LLM_ARCH_RAON1:
+        case LLM_ARCH_OLALA:
         case LLM_ARCH_INKLING2_LOOP:
             return LLAMA_ROPE_TYPE_NONE;
 

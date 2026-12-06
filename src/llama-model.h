@@ -357,6 +357,38 @@ struct llama_layer {
     struct ggml_tensor * ffn_latent_down = nullptr;
     struct ggml_tensor * ffn_latent_up = nullptr;
 
+    // Olala Mamba3-MIMO (M layer)
+    struct ggml_tensor * ssm_in_dyn  = nullptr; // in_proj_dyn (hidden, 2*R*d_state + num_rope_angles)
+    struct ggml_tensor * ssm_b_norm  = nullptr; // RMS norm on B  (d_state,)
+    struct ggml_tensor * ssm_c_norm  = nullptr; // RMS norm on C  (d_state,)
+    struct ggml_tensor * ssm_b_bias  = nullptr; // per-head bias on B  (n_head, R, d_state)
+    struct ggml_tensor * ssm_c_bias  = nullptr; // per-head bias on C  (n_head, R, d_state)
+    struct ggml_tensor * ssm_dt_bias = nullptr; // per-head dt bias    (n_head,)
+    struct ggml_tensor * ssm_mimo_x  = nullptr; // (n_head, R, headdim)
+    struct ggml_tensor * ssm_mimo_z  = nullptr; // (n_head, R, headdim)
+    struct ggml_tensor * ssm_mimo_o  = nullptr; // (n_head, R, headdim)
+    struct ggml_tensor * ssm_m3_bias  = nullptr; // packed constants (optional)
+    struct ggml_tensor * ssm_m3_mxz   = nullptr;
+    struct ggml_tensor * ssm_m3_norms = nullptr;
+    struct ggml_tensor * ssm_m3_misc  = nullptr;
+
+    // Olala Diff-TPA-V2 (V layer)
+    struct ggml_tensor * attn_gate           = nullptr; // block-level SiLU gate (hidden, n_signal * head_dim)
+    struct ggml_tensor * attn_wa_k           = nullptr; // (hidden, n_kv * rank)
+    struct ggml_tensor * attn_wa_v           = nullptr; // (hidden, n_kv * rank)
+    struct ggml_tensor * attn_wb_k           = nullptr; // (hidden, rank * head_dim)
+    struct ggml_tensor * attn_wb_v           = nullptr; // (hidden, rank * head_dim)
+    struct ggml_tensor * attn_shift_k        = nullptr; // (hidden, n_kv)
+    struct ggml_tensor * attn_shift_v        = nullptr; // (hidden, n_kv)
+    struct ggml_tensor * attn_lambda         = nullptr; // (hidden, n_noise)
+    struct ggml_tensor * attn_softmax_scaler = nullptr; // (n_head,)
+
+    // Olala geodesic-residual scalars
+    struct ggml_tensor * geo_mixer_scale = nullptr;
+    struct ggml_tensor * geo_mixer_bias  = nullptr;
+    struct ggml_tensor * geo_mlp_scale   = nullptr;
+    struct ggml_tensor * geo_mlp_bias    = nullptr;
+
     // K2 Horizon MoVA
     struct ggml_tensor * attn_v_gate   = nullptr;
     struct ggml_tensor * attn_v_gate_b = nullptr;

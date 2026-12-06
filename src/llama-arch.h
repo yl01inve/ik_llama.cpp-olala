@@ -111,6 +111,7 @@ enum llm_arch {
     LLM_ARCH_RAON1_NANO,
     LLM_ARCH_XING4_0,
     LLM_ARCH_STEP5,
+    LLM_ARCH_OLALA,
     LLM_ARCH_INKLING2_LOOP,
     LLM_ARCH_UNKNOWN,
 };
@@ -450,6 +451,32 @@ enum llm_tensor {
     LLM_TENSOR_SSM_D,                       // 45
     LLM_TENSOR_SSM_NORM,
     LLM_TENSOR_SSM_OUT,
+    // Olala (Mamba3-MIMO + Diff-TPA-V2 + geodesic residual + latent MoE)
+    LLM_TENSOR_ATTN_WA_K,           // olala: TPA factor A for K       (hidden -> n_kv * rank)
+    LLM_TENSOR_ATTN_WA_V,           // olala: TPA factor A for V       (hidden -> n_kv * rank)
+    LLM_TENSOR_ATTN_WB_K,           // olala: TPA factor B for K       (hidden -> rank * head_dim)
+    LLM_TENSOR_ATTN_WB_V,           // olala: TPA factor B for V       (hidden -> rank * head_dim)
+    LLM_TENSOR_ATTN_SHIFT_K,        // olala: token-shift alpha projection for K  (hidden -> n_kv)
+    LLM_TENSOR_ATTN_SHIFT_V,        // olala: token-shift alpha projection for V  (hidden -> n_kv)
+    LLM_TENSOR_ATTN_LAMBDA,         // olala: diff-V2 lambda projection            (hidden -> n_noise)
+    LLM_TENSOR_ATTN_SOFTMAX_SCALER, // olala: scalable-softmax per-head scaler (n_head,)
+    LLM_TENSOR_GEODESIC_MIXER_SCALE,// olala: geodesic residual scalar (mixer)
+    LLM_TENSOR_GEODESIC_MIXER_BIAS, // olala: geodesic residual scalar (mixer)
+    LLM_TENSOR_GEODESIC_MLP_SCALE,  // olala: geodesic residual scalar (mlp)
+    LLM_TENSOR_GEODESIC_MLP_BIAS,   // olala: geodesic residual scalar (mlp)
+    LLM_TENSOR_SSM_IN_DYN,          // olala: in_proj_dyn (B,C,angles)
+    LLM_TENSOR_SSM_B_NORM,          // olala: RMS norm on B before SSM
+    LLM_TENSOR_SSM_C_NORM,          // olala: RMS norm on C before SSM
+    LLM_TENSOR_SSM_B_BIAS,          // olala: per-head bias on B before SSM
+    LLM_TENSOR_SSM_C_BIAS,          // olala: per-head bias on C before SSM
+    LLM_TENSOR_SSM_DT_BIAS,         // olala: per-head dt bias (additive before softplus)
+    LLM_TENSOR_SSM_MIMO_X,          // olala: MIMO up-proj for x  (nheads, R, headdim)
+    LLM_TENSOR_SSM_MIMO_Z,          // olala: MIMO up-proj for z  (nheads, R, headdim)
+    LLM_TENSOR_SSM_MIMO_O,          // olala: MIMO down-proj for output (nheads, R, headdim)
+    LLM_TENSOR_SSM_M3_BIAS,         // olala: packed Mamba3-MIMO constants (optional)
+    LLM_TENSOR_SSM_M3_MXZ,          // olala: packed Mamba3-MIMO constants (optional)
+    LLM_TENSOR_SSM_M3_NORMS,        // olala: packed Mamba3-MIMO constants (optional)
+    LLM_TENSOR_SSM_M3_MISC,         // olala: packed Mamba3-MIMO constants (optional)
     LLM_TENSOR_SSM_BETA_ALPHA,
     LLM_TENSOR_SSM_ALPHA,
     LLM_TENSOR_SSM_BETA,                    // 50
