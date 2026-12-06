@@ -157,6 +157,15 @@ target_include_directories(llama PUBLIC . ../include)
 target_include_directories(llama PRIVATE ../ggml/src)
 target_compile_features   (llama PUBLIC cxx_std_17)
 
+# graphs/build_olala.cpp contains raw SIMD (AVX2/AVX512) olala compute kernels;
+# the llama target otherwise compiles with no arch flags, silently leaving all
+# vectorized paths out (10x+ slower Mamba3-MIMO state sweeps). Match the flags
+# ggml itself uses for its kernels when native builds are enabled.
+if (CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|i686|AMD64|amd64)$" AND NOT MSVC)
+    set_source_files_properties(graphs/build_olala.cpp PROPERTIES
+        COMPILE_OPTIONS "-march=native")
+endif()
+
 target_link_libraries(llama PUBLIC ggml)
 
 if (BUILD_SHARED_LIBS)

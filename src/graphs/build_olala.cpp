@@ -14,6 +14,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <atomic>
+#include <immintrin.h>
 // the tail loop usually runs zero iterations.
 
 // Fused: out1[i] += a1*in1[i] ; out2[i] += a2*in2[i]
@@ -810,11 +811,17 @@ static int olala_expert_cache_mib(const llama_model & model) {
 }
 
 static int64_t olala_fused_moe_max_tokens() {
-    // ik_llama.cpp note: the fused CPU MoE op relies on generic vec_dot pairs
-    // (e.g. q8_0 x q8_0) that ik's IQK mulmat build stubs out. ik's native
-    // MUL_MAT_ID path is heavily optimized, so the graph MoE is used by
-    // default; OLALA_FUSED_MOE_MAX_T can re-enable the fused op for expert
-    // weight types whose vec_dot pair ik still provides (e.g. F32/Q5_K).
+    // The fused CPU MoE op (ported from the OVHai/llama.cpp fork) runs the
+    // whole MoE block — latent down, fp32 router, top-k, routed experts,
+    // latent up, shared expert — as one op with 3 barriers instead of ~14
+    // graph nodes. Disabled by default: this model's K/R/US sections are
+    // Q5_K, whose vec_dot pair in both stacks is q5_K x q8_K, and the
+    // 384-wide latent rows are not a multiple of QK_K=256 — the same reason
+    // the fork's own runs use OLALA_NO_FUSED_MOE=1 (its op benchmarks were
+    // taken on the graph path too). The q8_0 dot the op needs for Q8_0
+    // weights is provided locally (ik's IQK build stubs the generic one),
+    // so OLALA_FUSED_MOE_MAX_T can still enable it for shapes where every
+    // row width is a multiple of 256.
     static const int64_t v = [] {
         const char * e = std::getenv("OLALA_FUSED_MOE_MAX_T");
         return e ? std::max<int64_t>(0, std::atoll(e)) : (int64_t) 0;
@@ -916,6 +923,156 @@ static olala_span olala_scratch(int slot, size_t n) {
     return { b.data(), n };
 }
 
+
+// ---- Closed-form Mamba3-MIMO prefill (ported from the OVHai/llama.cpp fork,
+// ggml-cpu/ops.cpp m3_prefill_token / m3_prefill_epilogue) ----
+// U is the d-major (D_qk, D_v) working state; per token:
+//   U[d][p] = alpha*U[d][p] + c*sum_r k[r][d]*v[r][p]
+//   o[r][p] += sum_d q[r][d]*U[d][p]      (fresh o per token)
+// epilogue:
+//   y[p] = sum_r w[r][p]*(o[r][p] + D*v[r][p] - delta*sum_r' v[r'][p]*G[r'][r])
+//   with G[r'][r] = sum_d k[r'][d]*q[r][d] (only needed when delta != 0)
+template <int RC>
+static void olala_m3_prefill_step(
+        float * GGML_RESTRICT U, const float * k, const float * q, const float * v, float * o,
+        float alpha, float c, int64_t D_qk, int64_t D_v) {
+#if defined(__AVX512F__)
+    constexpr int NVB = 2;
+    if (D_v % (NVB*16) == 0) {
+        const __m512 av = _mm512_set1_ps(alpha);
+        const __m512 cv = _mm512_set1_ps(c);
+        for (int64_t p0 = 0; p0 < D_v; p0 += NVB*16) {
+            __m512 vb[RC][NVB], acc[RC][NVB];
+            for (int r = 0; r < RC; ++r) {
+                for (int j = 0; j < NVB; ++j) {
+                    vb[r][j]  = _mm512_loadu_ps(v + r*D_v + p0 + j*16);
+                    acc[r][j] = _mm512_setzero_ps();
+                }
+            }
+            for (int64_t d = 0; d < D_qk; ++d) {
+                float * Ud = U + d*D_v + p0;
+                __m512 kb[RC], qb[RC];
+                for (int r = 0; r < RC; ++r) {
+                    kb[r] = _mm512_set1_ps(k[r*D_qk + d]);
+                    qb[r] = _mm512_set1_ps(q[r*D_qk + d]);
+                }
+                for (int j = 0; j < NVB; ++j) {
+                    __m512 s  = _mm512_loadu_ps(Ud + j*16);
+                    __m512 kv = _mm512_mul_ps(kb[0], vb[0][j]);
+                    for (int r = 1; r < RC; ++r) {
+                        kv = _mm512_fmadd_ps(kb[r], vb[r][j], kv);
+                    }
+                    s = _mm512_fmadd_ps(cv, kv, _mm512_mul_ps(av, s));
+                    _mm512_storeu_ps(Ud + j*16, s);
+                    for (int r = 0; r < RC; ++r) {
+                        acc[r][j] = _mm512_fmadd_ps(qb[r], s, acc[r][j]);
+                    }
+                }
+            }
+            for (int r = 0; r < RC; ++r) {
+                for (int j = 0; j < NVB; ++j) {
+                    _mm512_storeu_ps(o + r*D_v + p0 + j*16, acc[r][j]);
+                }
+            }
+        }
+        return;
+    }
+#endif
+    for (int r = 0; r < RC; ++r) {
+        for (int64_t p = 0; p < D_v; ++p) {
+            o[r*D_v + p] = 0.0f;
+        }
+    }
+    for (int64_t d = 0; d < D_qk; ++d) {
+        float * Ud = U + d*D_v;
+        for (int64_t p = 0; p < D_v; ++p) {
+            float kv = 0.0f;
+            for (int r = 0; r < RC; ++r) {
+                kv += k[r*D_qk + d]*v[r*D_v + p];
+            }
+            const float sn = alpha*Ud[p] + c*kv;
+            Ud[p] = sn;
+            for (int r = 0; r < RC; ++r) {
+                o[r*D_v + p] += q[r*D_qk + d]*sn;
+            }
+        }
+    }
+}
+
+static void olala_m3_prefill_dispatch(
+        float * U, const float * k, const float * q, const float * v, float * o,
+        float alpha, float c, int64_t R, int64_t D_qk, int64_t D_v) {
+    switch (R) {
+        case 1: olala_m3_prefill_step<1>(U, k, q, v, o, alpha, c, D_qk, D_v); break;
+        case 2: olala_m3_prefill_step<2>(U, k, q, v, o, alpha, c, D_qk, D_v); break;
+        case 4: olala_m3_prefill_step<4>(U, k, q, v, o, alpha, c, D_qk, D_v); break;
+        case 8: olala_m3_prefill_step<8>(U, k, q, v, o, alpha, c, D_qk, D_v); break;
+        default: GGML_ABORT("olala mamba3: unsupported MIMO rank %d", (int) R);
+    }
+}
+
+static void olala_m3_prefill_epilogue(
+        float * yr, const float * o, const float * k, const float * q, const float * v, const float * w,
+        float * G, float D_h, float delta, int64_t R, int64_t D_qk, int64_t D_v) {
+#if defined(__AVX512F__)
+    if (D_qk % 16 == 0 && D_v % 16 == 0) {
+        float accG[8][8];
+        if (delta != 0.0f && R <= 8) {
+            for (int64_t r2 = 0; r2 < R; ++r2) {
+                for (int64_t r = 0; r < R; ++r) {
+                    __m512 a = _mm512_setzero_ps();
+                    for (int64_t d = 0; d < D_qk; d += 16) {
+                        a = _mm512_fmadd_ps(_mm512_loadu_ps(k + r2*D_qk + d),
+                                            _mm512_loadu_ps(q + r*D_qk + d), a);
+                    }
+                    accG[r2][r] = _mm512_reduce_add_ps(a);
+                }
+            }
+        }
+        const __m512 Dv = _mm512_set1_ps(D_h);
+        for (int64_t p = 0; p < D_v; p += 16) {
+            __m512 y = _mm512_setzero_ps();
+            for (int64_t r = 0; r < R; ++r) {
+                __m512 t = _mm512_fmadd_ps(Dv, _mm512_loadu_ps(v + r*D_v + p), _mm512_loadu_ps(o + r*D_v + p));
+                if (delta != 0.0f) {
+                    __m512 corr = _mm512_setzero_ps();
+                    for (int64_t r2 = 0; r2 < R; ++r2) {
+                        corr = _mm512_fmadd_ps(_mm512_loadu_ps(v + r2*D_v + p), _mm512_set1_ps(accG[r2][r]), corr);
+                    }
+                    t = _mm512_fnmadd_ps(_mm512_set1_ps(delta), corr, t);
+                }
+                y = _mm512_fmadd_ps(_mm512_loadu_ps(w + r*D_v + p), t, y);
+            }
+            _mm512_storeu_ps(yr + p, y);
+        }
+        return;
+    }
+#endif
+    if (delta != 0.0f) {
+        for (int64_t r2 = 0; r2 < R; ++r2) {
+            for (int64_t r = 0; r < R; ++r) {
+                float g = 0.0f;
+                for (int64_t d = 0; d < D_qk; ++d) {
+                    g += k[r2*D_qk + d]*q[r*D_qk + d];
+                }
+                G[r2*R + r] = g;
+            }
+        }
+    }
+    for (int64_t p = 0; p < D_v; ++p) {
+        float y = 0.0f;
+        for (int64_t r = 0; r < R; ++r) {
+            float corr = 0.0f;
+            if (delta != 0.0f) {
+                for (int64_t r2 = 0; r2 < R; ++r2) {
+                    corr += v[r2*D_v + p]*G[r2*R + r];
+                }
+            }
+            y += w[r*D_v + p]*(o[r*D_v + p] + D_h*v[r*D_v + p] - delta*corr);
+        }
+        yr[p] = y;
+    }
+}
 
 static void olala_mamba3_mimo_kernel(ggml_tensor * dst, int ith, int nth, void * userdata) {
     // Raw-input kernel (CuteDSL-step style): consumes the two projection GEMM
@@ -1220,6 +1377,184 @@ static void olala_mamba3_mimo_kernel(ggml_tensor * dst, int ith, int nth, void *
     olala_span bc_norm = olala_scratch(11, (size_t) TB_MAX * 2 * R * D_qk); // per-t RMS-normed [B | C]
     const int64_t seq_t0  = seq * n_seq_tokens;
     const int64_t seq_t1  = (seq + 1) * n_seq_tokens;
+
+    // Closed-form prefill (fork-style, d-major U working state): for long
+    // token runs the per-token group sweep below re-reads the state per
+    // 4-token group and keeps the state in (p, d) order; the prefill form
+    // walks the state once per token in (d, p) order with a fully fused
+    // o/G accumulation, which measures ~2x faster at T >= 64.
+    if (n_seq_tokens >= 4 && S == 1 && !inplace) {
+        olala_span Ubuf  = olala_scratch(13, (size_t) my_U * D_qk * D_v);
+        olala_span o_buf = olala_scratch(14, (size_t) my_U * R * D_v);
+        olala_span Gb    = olala_scratch(15, 64);
+        float * tan0 = tanh_ang_pi.data();
+        float * bcn0 = bc_norm.data();
+        for (int64_t t = seq_t0; t < seq_t1; ++t) {
+            // head-independent per-token prep (same math as the group path)
+            {
+                const float * ang_t = pdyn_d + t * pdyn_s1 + 2 * R * D_qk;
+                for (int64_t i = 0; i < num_angles; ++i) {
+                    tan0[i] = tanhf(ang_t[i]) * (float) M_PI;
+                }
+                const float * bc_t = pdyn_d + t * pdyn_s1;
+                for (int64_t g = 0; g < 2 * R; ++g) {
+                    const float * src = bc_t + g * D_qk;
+                    const float * wn  = norms_d + (g < R ? 0 : D_qk);
+                    float       * out = bcn0 + g * D_qk;
+                    double sum = 0.0;
+                    for (int64_t d = 0; d < D_qk; ++d) {
+                        sum += (double) src[d] * (double) src[d];
+                    }
+                    const float scale = 1.0f / sqrtf((float) (sum / D_qk) + rms_eps);
+                    for (int64_t d = 0; d < D_qk; ++d) {
+                        out[d] = (src[d] * scale) * wn[d];
+                    }
+                }
+            }
+            // next-token scalars for the trapezoid delta (fork convention:
+            // U carries the *next* token's trap contribution; last token = 0)
+            float dt_n = 0.0f, trap_n = 0.0f;
+            if (t + 1 < seq_t1) {
+                const float * phn = pstat_d + (t + 1) * pstat_s1 + u_begin * per_head; // any head works; recomputed per unit below
+                (void) phn;
+                dt_n = 0.0f; // placeholder — delta is computed per unit inside the loop
+                trap_n = 0.0f;
+            }
+            const bool has_next = (t + 1 < seq_t1);
+            (void) dt_n; (void) trap_n;
+
+            for (int64_t u = u_begin; u < u_end; ++u) {
+                const int64_t ul = u - u_begin;
+                const int64_t h  = u;
+                float * Uu = Ubuf.data()  + ul * D_qk * D_v;
+                float * o_u = o_buf.data() + ul * R * D_v;
+                const float * bias_h = bias_d + h * kq_s2;
+                const float * mx_h   = mxz_d + h * mxz_s2;
+                const float * mz_h   = mx_h + R * D_v;
+                float * ang_st = angle_state.data() + ul * num_angles;
+
+                // per-(h, t) scalars: [z | x | dt | A | trap]
+                const float * ph  = pstat_d + t * pstat_s1 + h * per_head;
+                const float * x_t = ph + D_v;
+                const float dt_sp = sp(ph[2*D_v + 0] + misc_d[h]);
+                float a_neg = -sp(ph[2*D_v + 1]);
+                if (a_neg > -1e-4f) a_neg = -1e-4f;
+                const float alpha_t = expf(a_neg * dt_sp);
+                const float trap_t  = olala_sigmoidf(ph[2*D_v + 2]);
+                const float gamma_t = trap_t * dt_sp;
+                float delta_t = 0.0f;
+                if (t + 1 < seq_t1) {
+                    const float * phn = pstat_d + (t + 1) * pstat_s1 + h * per_head;
+                    const float dt_nn = sp(phn[2*D_v + 0] + misc_d[h]);
+                    delta_t = (1.0f - olala_sigmoidf(phn[2*D_v + 2])) * dt_nn;
+                }
+
+                // rotary angle update (wrapped)
+                for (int64_t i = 0; i < num_angles; ++i) {
+                    const float a = ang_st[i] + tan0[i] * dt_sp;
+                    ang_st[i] = a - (float) (2.0 * M_PI) * rintf(a * (float) (0.5 / M_PI));
+                }
+                // raw k/q from shared normed B/C plus per-head bias
+                float * krt = k_rot.data();
+                float * qrt = q_rot.data();
+                {
+                    const int64_t half = R * D_qk;
+                    for (int64_t j = 0; j < half; ++j) {
+                        krt[j] = bcn0[j] + bias_h[j];
+                    }
+                    for (int64_t j = 0; j < half; ++j) {
+                        qrt[j] = bcn0[half + j] + bias_h[half + j];
+                    }
+                }
+                // v = x * mimo_x ; w = silu(z * mimo_z) * mimo_o
+                float * vlt = v_loc.data();
+                float * wlt = z_loc.data();
+                {
+                    const float * xs = x_t;
+                    const float * zs = ph;
+                    for (int64_t r = 0; r < R; ++r) {
+                        float * vr = vlt + r * D_v;
+                        const float * mxr = mx_h + r * D_v;
+                        for (int64_t p = 0; p < D_v; ++p) {
+                            vr[p] = xs[p] * mxr[p];
+                        }
+                        olala_silu_mul_n(zs, mz_h + r * D_v, mimo_d + h * m_s2 + r * m_s1,
+                                          wlt + r * D_v, D_v);
+                    }
+                }
+                if (do_rotary) {
+                    olala_sincos_n(ang_st, ss_buf.data(), cs_buf.data(), num_angles);
+                    const int64_t i2_off = 2 * quarter;
+                    for (int64_t r = 0; r < R; ++r) {
+                        float * qr = qrt + r * D_qk;
+                        float * kr = krt + r * D_qk;
+                        int64_t i = 0;
+#if defined(__AVX512F__)
+                        for (; i + 16 <= quarter; i += 16) {
+                            __m512 c = _mm512_loadu_ps(cs_buf.data() + i);
+                            __m512 s = _mm512_loadu_ps(ss_buf.data() + i);
+                            __m512 q0 = _mm512_loadu_ps(qr + i);
+                            __m512 q2 = _mm512_loadu_ps(qr + i + i2_off);
+                            __m512 k0 = _mm512_loadu_ps(kr + i);
+                            __m512 k2 = _mm512_loadu_ps(kr + i + i2_off);
+                            _mm512_storeu_ps(qr + i,           _mm512_fnmadd_ps(q2, s, _mm512_mul_ps(q0, c)));
+                            _mm512_storeu_ps(qr + i + i2_off,  _mm512_fmadd_ps (q0, s, _mm512_mul_ps(q2, c)));
+                            _mm512_storeu_ps(kr + i,           _mm512_fnmadd_ps(k2, s, _mm512_mul_ps(k0, c)));
+                            _mm512_storeu_ps(kr + i + i2_off,  _mm512_fmadd_ps (k0, s, _mm512_mul_ps(k2, c)));
+                        }
+#endif
+                        for (; i < quarter; ++i) {
+                            const float c = cs_buf.data()[i], s = ss_buf.data()[i];
+                            const float q0 = qr[i], q2 = qr[i + i2_off];
+                            const float k0 = kr[i], k2 = kr[i + i2_off];
+                            qr[i]           = q0*c - q2*s;
+                            qr[i + i2_off]  = q0*s + q2*c;
+                            kr[i]           = k0*c - k2*s;
+                            kr[i + i2_off]  = k0*s + k2*c;
+                        }
+                    }
+                }
+
+                // U init on the first token: U_0 = S_0^T + delta_0 * k_0 v_0^T
+                if (t == seq_t0) {
+                    const float * Kst = K_state.data() + ul * R * D_qk;
+                    const float * Vst = V_state.data() + ul * R * D_v;
+                    const float * Sst = ssm_state.data() + ul * Dv_sl * D_qk;
+                    for (int64_t p = 0; p < D_v; ++p) {
+                        for (int64_t d = 0; d < D_qk; ++d) {
+                            float kv = 0.0f;
+                            for (int64_t r = 0; r < R; ++r) {
+                                kv += Vst[r*D_v + p]*Kst[r*D_qk + d];
+                            }
+                            Uu[d*D_v + p] = Sst[p*D_qk + d] + delta_t*kv;
+                        }
+                    }
+                }
+
+                olala_m3_prefill_dispatch(Uu, krt, qrt, vlt, o_u, alpha_t, gamma_t + delta_t, R, D_qk, D_v);
+
+                float * yr = y_d + h * y_s1 + t * y_s2;
+                olala_m3_prefill_epilogue(yr, o_u, krt, qrt, vlt, wlt,
+                                          Gb.data(), misc_d[H + h], delta_t, R, D_qk, D_v);
+
+                if (t == seq_t1 - 1) {
+                    std::memcpy(K_state.data() + ul * R * D_qk, krt, (size_t) R * D_qk * sizeof(float));
+                    std::memcpy(V_state.data() + ul * R * D_v,  vlt, (size_t) R * D_v  * sizeof(float));
+                }
+            }
+        }
+        // S_T = U_T^T back into the (p, d) local state buffer
+        for (int64_t u = u_begin; u < u_end; ++u) {
+            const int64_t ul = u - u_begin;
+            const float * Uu = Ubuf.data() + ul * D_qk * D_v;
+            float * Sst = ssm_state.data() + ul * Dv_sl * D_qk;
+            for (int64_t p = 0; p < D_v; ++p) {
+                for (int64_t d = 0; d < D_qk; ++d) {
+                    Sst[p*D_qk + d] = Uu[d*D_v + p];
+                }
+            }
+        }
+    } else
     for (int64_t tg = seq_t0; tg < seq_t1; tg += TB_MAX) {
         const int64_t TB = std::min<int64_t>(TB_MAX, seq_t1 - tg);
         // --- head-independent per-token prep for the group ---

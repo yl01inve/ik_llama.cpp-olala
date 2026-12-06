@@ -5,6 +5,14 @@
 #include "olala-pager.h"
 #include "ggml-impl.h"
 
+// minimal Q8_0 block layout (avoids pulling in ggml-common.h's macro zoo)
+#define OLALA_QK8_0 32
+typedef struct {
+    ggml_fp16_t d;          // delta
+    int8_t   qs[OLALA_QK8_0]; // quants
+} olala_block_q8_0;
+
+
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -1070,10 +1078,61 @@ static void olala_moe_select(const float * lt, const float * bd, int64_t n_exper
     }
 }
 
+// ik_llama.cpp note: with GGML_USE_IQK_MULMAT, ik stubs the generic
+// ggml_vec_dot_q8_0_q8_0 (its mul_mat routes q8_0 through dedicated paths).
+// The fused MoE op needs a standalone dot, so provide one here (AVX2 path
+// identical to the OVHai/llama.cpp fork's ggml-cpu/arch/x86/quants.c).
+static void olala_vec_dot_q8_0_q8_0(int n, float * s, size_t bs, const void * vx, size_t bx, const void * vy, size_t by, int nrc) {
+    const int qk = OLALA_QK8_0;
+    const int nb = n / qk;
+    assert(n % qk == 0);
+    assert(nrc == 1);
+    GGML_UNUSED(nrc);
+    GGML_UNUSED(bx);
+    GGML_UNUSED(by);
+    GGML_UNUSED(bs);
+
+    const olala_block_q8_0 * x = (const olala_block_q8_0 *) vx;
+    const olala_block_q8_0 * y = (const olala_block_q8_0 *) vy;
+
+    int ib = 0;
+    float sumf = 0.f;
+#if defined(__AVX2__)
+    __m256 acc = _mm256_setzero_ps();
+    for (; ib < nb; ++ib) {
+        const __m256 d = _mm256_set1_ps(GGML_FP16_TO_FP32(x[ib].d) * GGML_FP16_TO_FP32(y[ib].d));
+        const __m256i qx = _mm256_loadu_si256((const __m256i *) x[ib].qs);
+        const __m256i qy = _mm256_loadu_si256((const __m256i *) y[ib].qs);
+        const __m256i ax = _mm256_sign_epi8(qx, qx);
+        const __m256i sy = _mm256_sign_epi8(qy, qx);
+        const __m256i p16 = _mm256_maddubs_epi16(ax, sy);
+        const __m256i p32 = _mm256_madd_epi16(_mm256_set1_epi16(1), p16);
+        acc = _mm256_fmadd_ps(d, _mm256_cvtepi32_ps(p32), acc);
+    }
+    __m128 tmp = _mm256_extractf128_ps(acc, 1);
+    tmp = _mm_add_ps(tmp, _mm256_castps256_ps128(acc));
+    tmp = _mm_add_ps(tmp, _mm_movehl_ps(tmp, tmp));
+    tmp = _mm_add_ss(tmp, _mm_movehdup_ps(tmp));
+    sumf = _mm_cvtss_f32(tmp);
+#else
+    for (; ib < nb; ++ib) {
+        int sumi = 0;
+        for (int j = 0; j < qk; ++j) {
+            sumi += x[ib].qs[j]*y[ib].qs[j];
+        }
+        sumf += sumi*(GGML_FP16_TO_FP32(x[ib].d)*GGML_FP16_TO_FP32(y[ib].d));
+    }
+#endif
+    *s = sumf;
+}
+
 // out[t*out_stride + r] = W[r] . xq[t], r in [r0, r1)
 static void olala_moe_gemv(const ggml_tensor * W, const char * wbase, int64_t K, int64_t r0, int64_t r1,
                             const char * xq, size_t xq_stride, int64_t T, float * out, int64_t out_stride) {
-    ggml_vec_dot_t const vec_dot = ggml_internal_get_type_traits(W->type).vec_dot;
+    ggml_vec_dot_t vec_dot = ggml_internal_get_type_traits(W->type).vec_dot;
+    if (W->type == GGML_TYPE_Q8_0) {
+        vec_dot = olala_vec_dot_q8_0_q8_0; // ik IQK stubs the generic q8_0 dot
+    }
     const size_t nb1 = W->nb[1];
     for (int64_t r = r0; r < r1; ++r) {
         const char * wrow = wbase + r*nb1;
@@ -1373,7 +1432,10 @@ static void ggml_compute_forward_olala_moe_f32(
 
         // expert up rows, flattened over (pair in expert order, row)
         {
-            ggml_vec_dot_t const vec_dot = ggml_internal_get_type_traits(W_up->type).vec_dot;
+            ggml_vec_dot_t vec_dot = ggml_internal_get_type_traits(W_up->type).vec_dot;
+            if (W_up->type == GGML_TYPE_Q8_0) {
+                vec_dot = olala_vec_dot_q8_0_q8_0; // ik IQK stubs the generic q8_0 dot
+            }
             const int64_t n_rows = T*k*d.n_ff;
             olala_moe_split(n_rows, ith, nth, &a, &b);
             olala_moe_populated pop;
@@ -1400,7 +1462,10 @@ static void ggml_compute_forward_olala_moe_f32(
 
     // ---- stage C: expert down rows, flattened over (pair in expert order, row)
     {
-        ggml_vec_dot_t const vec_dot = ggml_internal_get_type_traits(W_down->type).vec_dot;
+        ggml_vec_dot_t vec_dot = ggml_internal_get_type_traits(W_down->type).vec_dot;
+        if (W_down->type == GGML_TYPE_Q8_0) {
+            vec_dot = olala_vec_dot_q8_0_q8_0; // ik IQK stubs the generic q8_0 dot
+        }
         const int64_t n_rows = T*k*d.n_lat;
         olala_moe_split(n_rows, ith, nth, &a, &b);
         int64_t last_pair = -1;
