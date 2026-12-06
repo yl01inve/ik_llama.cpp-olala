@@ -125,6 +125,27 @@ kernel。fused MoE op 已隨本移植帶入但預設停用（依賴通用
 開啟值仍受 q5_K→q8_K 量化 256 對齊限制，此模型不適用），後續可接上
 ik 原生量化 GEMM 重啟（env `OLALA_FUSED_MOE_MAX_T`）。
 
+## 官方量化版本驗證
+
+官方（OVHaiLLM/Olala-v1.0-mini-7A1B-GGUF）共發布 4 種量化：
+`bf16`、`q8_0-safe2`、`q6_k`、`q5_k_m`。每種都以下列流程驗證
+（ik 移植版 vs 官方 fork，同輸入 "The capital of France is"，5 token
+prefill + 8 token 貪婪生成）：
+
+| 量化 | tokenizer | prefill argmax | 8 生成 token | prefill logit 差 |
+|---|---|---|---|---|
+| bf16 | 一致 | 一致（12095） | 逐一相同 | 0.02% |
+| q8_0-safe2 | 一致 | 一致 | 逐一相同 | 0.55% |
+| q6_k | 一致 | 一致 | 逐一相同 | 0.58% |
+| q5_k_m | 一致 | 一致 | 逐一相同 | ~0.7% |
+
+生成序列（四種量化 ik 與 fork 全部相同）：
+`."` → ` So` → ` the` → ` output` → ` is` → ` "` → `Paris` → `".`
+
+logit 差異來自 ik 引擎的 8-bit 激活量化 GEMM（權重精度越高差異越小：
+bf16 權重時僅 0.02%），屬精度特性而非錯誤。架構移植本身不限量化類型；
+ik 引擎支援的量化類型（含 IQK 系列）均可載入 olala 模型。
+
 ## 精度說明
 
 ik 的 IQK mul-mat 將激活量化為 8-bit（fork 為 fp32 激活），單層相對誤
