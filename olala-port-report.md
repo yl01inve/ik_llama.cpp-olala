@@ -57,28 +57,32 @@ ik 端以同等 env-gated dump hook 對照；並支援 `OLALA_RESTORE_DIR/BLOCK`
 M kernel 以非 inplace 模式註冊（不需 src_ids）、dump op 對 strided
 view（ggml_top_k 輸出）的 stride 處理。
 
-## 效能（本機：2× Sapphire Rapids，80 執行緒，無 GPU）
+## 效能（同機對照：2× Sapphire Rapids，80 執行緒，無 GPU；同時段測得）
 
-ik llama-bench（fa=1）對照 fork llama-bench（fa=1, repack=0）與模型卡
-（MacBook M5）：
+同一台機器、同一 bench 工具（llama-bench，fa=1，fork 加 `--repack 0`
+與 `OLALA_NO_FUSED_MOE=1`）量測：
 
-| 系統 | pp512 (t/s) | tg128 (t/s) | 備註 |
-|---|---:|---:|---|
-| 模型卡（M5） | 798 | 44 | 參考 |
-| fork llama.cpp（本機 t=40） | 406.45 | 59.22 | 高度特化 kernel（in-place M op、prefill 分塊路徑、fused MoE、packed weights、bf16 GEMM） |
-| ik 移植（本機 t=32） | 138.2 | 43.5 | 通用路徑（MUL_MAT/MUL_MAT_ID + raw-input MIMO kernel） |
-| ik 移植（本機 t=48） | 148.1 | 42.4 | 本機最佳區間 |
-| ik 移植（本機 t=40） | 92–120 | 36.6–36.9 | 與 fork 相同執行緒數對照 |
+| threads | fork pp512 | fork tg128 | ik pp512 | ik tg128 | pp 差距 | tg 差距 |
+|---:|---:|---:|---:|---:|---:|---:|
+| 32 | 397.8 | 50.4 | 138.5 | 42.7 | 2.9× | 1.18× |
+| 40 | 402.3 | 46.1 | 92–120（變異大） | 36.6–36.9 | 3.4–4.4× | 1.25× |
+| 48 | 433.1 | 45.2 | 146.4 | 42.7 | 3.0× | 1.06× |
 
-執行緒掃描（pp512/tg128）：t=16: 74/27、t=24: 121/38、t=32: 138/43.5、
-t=40: ~120/37（變異大）、t=48: 148/42.4、t=56: 151/40.8、t=64: 150/40.4、
+雙方各自最佳：fork 433/50.4（t=48/32）vs ik 146/42.7（t=48/32）→
+**prefill 約 3.0× 落後、decode 約 1.1–1.2× 落後**。
+
+ik 執行緒掃描（pp512/tg128）：t=16: 74/27、t=24: 121/38、t=32: 138/43、
+t=40: 92–120/37（變異大）、t=48: 148/42、t=56: 151/41、t=64: 150/40、
 t=80: 54（prefill 崩潰）。
+
+（附註：模型卡數據 798/44 為 MacBook M5，不同硬體，僅供參考、不納入
+同機比較。tg128 的 ik 移植值 42.7 恰與 M5 的 44 相當，屬巧合。）
 
 **差距分析**：fork 的速度優勢主要來自（1）MoE fused 單一 op（3 個
 barrier 取代 ~14 個節點）與 packed/交錯權重、（2）Mamba3 kernel 的
 in-place 模式與 chunked prefill、（3）bf16 投影 GEMV mega-kernel。移植
 版目前使用 ik 通用 `MUL_MAT`/`MUL_MAT_ID` 與非 inplace raw-input
-kernel，故 prefill 約 2.7×、decode 約 1.4× 落後。fused MoE op 已隨本
+kernel，故 prefill 約 3.0×、decode 約 1.1–1.2× 落後。fused MoE op 已隨本
 移植帶入但預設停用（依賴通用 `ggml_vec_dot_q8_0_q8_0`，ik 的 IQK
 stub 不支援），後續可接上 ik 原生量化 GEMM 重啟（env
 `OLALA_FUSED_MOE_MAX_T`）。
