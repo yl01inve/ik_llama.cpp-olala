@@ -1108,6 +1108,77 @@ static common_chat_params common_chat_params_init_gpt_oss(const common_chat_temp
     return data;
 }
 
+// Olala (OVHai) - channel-based format:
+//   <|im_start|>assistant<|channel_start|>analysis<|content|>...<|channel_end|>
+//   <|channel_start|>final<|content|>...<|channel_end|>
+//   [<|channel_start|>tools<|content|><toolcalls><call id="ID"><name>N</name><arguments>{json}</arguments></call>...</toolcalls><|channel_end|>]
+//   <|im_end|>
+// Tool results come back as role=tool messages with metadata/tool_output channels.
+static common_chat_params common_chat_params_init_olala(const common_chat_template &          tmpl,
+                                                        const autoparser::generation_params & inputs) {
+    common_chat_params data;
+
+    data.prompt            = common_chat_template_direct_apply_impl(tmpl, inputs);
+    data.format            = COMMON_CHAT_FORMAT_PEG_NATIVE;
+    data.supports_thinking = true;
+    // The analysis channel holds the thinking text (for reasoning-budget support).
+    data.thinking_start_tag = "<|channel_start|>analysis<|content|>";
+    data.thinking_end_tag   = "<|channel_end|>";
+
+    // These special tokens must survive tokenization for the parser to work.
+    data.preserved_tokens = {
+        "<|im_start|>", "<|im_end|>", "<|channel_start|>", "<|channel_end|>", "<|content|>",
+    };
+
+    const auto has_tools = inputs.tools.is_array() && !inputs.tools.empty() &&
+                           inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE;
+    const auto extract_reasoning = inputs.reasoning_format != COMMON_REASONING_FORMAT_NONE;
+
+    auto parser = build_chat_peg_parser([&](common_chat_peg_builder & p) {
+        const auto ch_end = p.literal("<|channel_end|>");
+        auto chan_open = [&](const char * channel) {
+            return p.literal("<|channel_start|>") + p.literal(channel) + p.literal("<|content|>");
+        };
+
+        // The generation prompt is "<|im_start|>assistant<|channel_start|>analysis<|content|>"
+        // (included in the parse input), so the message header must be consumed here.
+        auto assistant_open = p.optional(p.literal("<|im_start|>assistant"));
+
+        // analysis channel (assistant private reasoning); the generation prompt ends
+        // inside it, so it must be parsed leniently (may be empty and pre-closed).
+        auto analysis = p.rule("analysis",
+            extract_reasoning
+                ? (assistant_open + chan_open("analysis") + p.reasoning(p.until("<|channel_end|>")) + ch_end)
+                : (assistant_open + chan_open("analysis") + p.content(p.until("<|channel_end|>")) + ch_end));
+
+        // final channel (user-facing content)
+        auto final_ch = p.rule("final", chan_open("final") + p.content(p.until("<|channel_end|>")) + ch_end);
+
+        if (has_tools) {
+            // tools channel: <toolcalls><call id="..."><name>...</name><arguments>{...}</arguments></call>...</toolcalls>
+            auto toolcall = p.tool(
+                p.tool_open(p.literal("<call id=\"") + p.tool_id(p.until("\">")) + p.literal("\"><name>") +
+                            p.tool_name(p.until("</name>")) + p.literal("</name><arguments>")) +
+                p.tool_args(p.until("</arguments>")) +
+                p.literal("</arguments></call>"));
+            auto tools_ch = p.rule("tools",
+                chan_open("tools") + p.literal("<toolcalls>") + p.zero_or_more(toolcall) +
+                p.literal("</toolcalls>") + ch_end);
+
+            return p.zero_or_more(analysis) + p.zero_or_more(final_ch) + p.optional(tools_ch) +
+                   p.optional(p.literal("<|im_end|>"));
+        }
+
+        // No tools requested: swallow any hallucinated tools channel as unsolicited.
+        auto unsolicited = p.rule("unsolicited", p.atomic(chan_open("tools") + p.until("<|im_end|>")));
+        return p.zero_or_more(analysis) + p.zero_or_more(final_ch) + p.optional(unsolicited) +
+               p.optional(p.literal("<|im_end|>"));
+    });
+
+    data.parser = parser.save();
+    return data;
+}
+
 static common_chat_params common_chat_params_init_gemma4(const common_chat_template &    tmpl,
                                                          const autoparser::generation_params & inputs) {
     common_chat_params data;
@@ -2973,6 +3044,12 @@ std::optional<common_chat_params> common_chat_try_specialized_template(
     if (is_inkling2_template(src)) {
         LOG_DBG("Using specialized template: Inkling 2\n");
         return common_chat_params_init_inkling2(tmpl, params);
+    }
+
+    // Olala (OVHai) - unique <|channel_start|>{channel}<|content|> channel structure
+    if (src.find("<|channel_start|>") != std::string::npos && src.find("<|content|>") != std::string::npos) {
+        LOG_DBG("Using specialized template: Olala\n");
+        return common_chat_params_init_olala(tmpl, params);
     }
 
     // GPT-OSS - has unique channel-based structure that needs dedicated handler
